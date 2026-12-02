@@ -55,10 +55,12 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
         // Execute & gather info
         $responseRaw = curl_exec($ch);
         $statusCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        if (curl_errno($ch)) {
-            error_log('cURL error: ' . curl_error($ch));
-        }
+        $transportError = curl_error($ch);
         curl_close($ch);
+
+        if ($responseRaw === false) {
+            return ['result' => [], 'error' => $transportError ?: 'No response from Typesense', 'statusCode' => $statusCode];
+        }
 
         // Decode JSON (or fall back to raw if invalid JSON)
         $json = json_decode($responseRaw, true);
@@ -71,7 +73,7 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
 
         return [
             'result' => $json,
-            'error' => $statusCode >= 400 ? $json['message'] ?? $responseRaw : null,
+            'error' => $statusCode < 200 || $statusCode >= 300 ? $json['message'] ?? "Unexpected HTTP status $statusCode" : null,
             'statusCode' => $statusCode,
         ];
     }
@@ -90,6 +92,7 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
                 ['name' => 'post_excerpt', 'type' => 'string', 'locale' => $locale],
                 ['name' => 'content', 'type' => 'string', 'locale' => $locale],
                 ['name' => 'permalink', 'type' => 'string'],
+                ['name' => 'thumbnail_alt', 'type' => 'string', 'optional' => true, 'locale' => $locale],
                 ['name' => 'tags', 'type' => 'string[]', 'facet' => true, 'optional' => true, 'locale' => $locale],
                 [
                     'name' => 'categories',
@@ -105,12 +108,10 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
 
         $response = $this->sendRequest('POST', '/collections', $collectionData);
 
-        if (!empty($response['error'])) {
-            error_log(\json_encode($response));
-            $allowedErrors = [409];
-            if (!in_array($response['statusCode'], $allowedErrors)) {
-                error_log(\json_encode($response));
-            }
+        if ($response['statusCode'] === 409) {
+            $this->checkThumbnailAltSchema();
+        } elseif ($response['error'] !== null) {
+            $this->reportWriteFailure('create collection', $response);
         }
     }
 
@@ -143,11 +144,62 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
 
     public function clearObjects()
     {
+        // A truncate preserves inferred fields, so check even without --settings=true.
+        if (!$this->checkThumbnailAltSchema()) {
+            return null;
+        }
+
         $response = $this->sendRequest('DELETE', "/collections/{$this->collectionName}/documents?truncate=true");
-        if ($response['error']) {
-            error_log(\json_encode($response['error']));
+        if ($response['error'] !== null) {
+            $this->reportWriteFailure('clear collection', $response);
         }
         return $response['result'];
+    }
+
+    private function checkThumbnailAltSchema(): bool
+    {
+        $response = $this->sendRequest('GET', '/collections/' . rawurlencode($this->collectionName));
+        if ($response['error'] !== null) {
+            $this->reportWriteFailure('check collection schema', $response);
+            return false;
+        }
+
+        $fields = $response['result']['fields'] ?? null;
+        if (!is_array($fields)) {
+            $this->reportWriteFailure('check collection schema', [
+                'statusCode' => $response['statusCode'],
+                'error' => 'Typesense did not return a collection schema.',
+            ]);
+            return false;
+        }
+
+        $type = array_column($fields, 'type', 'name')['thumbnail_alt'] ?? null;
+        if ($type === null || $type === 'string') {
+            return true;
+        }
+
+        $this->reportWriteFailure('check collection schema', [
+            'statusCode' => $response['statusCode'],
+            'error' => "thumbnail_alt is {$type}; expected string. The collection was not cleared. Build and verify a replacement collection before switching search.",
+        ]);
+        return false;
+    }
+
+    private function reportWriteFailure(string $operation, array $response): void
+    {
+        $message = sprintf(
+            'Typesense could not %s for "%s" (HTTP %d): %s',
+            $operation,
+            $this->collectionName,
+            $response['statusCode'],
+            $response['error'],
+        );
+        if (defined('WP_CLI') && WP_CLI) {
+            // Algolia Index catches exceptions during indexing and may still print success.
+            \WP_CLI::error($message);
+        }
+
+        error_log($message);
     }
 
     public function deleteObject(string $objectId)
@@ -179,11 +231,14 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
             ],
         ]);
 
+        // Apply this after filters so the wildcard never receives a non-string alt value.
+        $alt = $data['thumbnail_alt'] ?? null;
+        $data['thumbnail_alt'] = is_scalar($alt) ? (string) $alt : '';
+
         $response = $this->sendRequest('POST', "/collections/{$this->collectionName}/documents", $data);
 
-        if ($response['error']) {
-            error_log('Typesense API error - Status Code: ' . $response['statusCode']);
-            error_log(\json_encode($data));
+        if ($response['error'] !== null) {
+            $this->reportWriteFailure('save document ' . $data['id'], $response);
             return null;
         }
         return $response['result'];
