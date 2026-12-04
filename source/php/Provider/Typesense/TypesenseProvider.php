@@ -235,7 +235,7 @@ class TypesenseProvider implements \AlgoliaIndex\Provider\AbstractProvider
         $alt = $data['thumbnail_alt'] ?? null;
         $data['thumbnail_alt'] = is_scalar($alt) ? (string) $alt : '';
 
-        $response = $this->sendRequest('POST', "/collections/{$this->collectionName}/documents", $data);
+        $response = $this->sendRequest('POST', "/collections/{$this->collectionName}/documents?action=upsert", $data);
 
         if ($response['error'] !== null) {
             $this->reportWriteFailure('save document ' . $data['id'], $response);
